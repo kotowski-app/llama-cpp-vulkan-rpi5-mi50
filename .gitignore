@@ -1,0 +1,14 @@
+# Everything generated lives under build/ (gitignored): src/ (upstream clone),
+# sysroot/ (arm64 trixie), out/ (artifacts), toolchain-aarch64.cmake.
+build/
+
+# Scratch space
+tmp/
+
+# Personal developer notes for debugging
+notes.txt
+
+# Editor / OS junk
+*.swp
+*~
+.DS_Store

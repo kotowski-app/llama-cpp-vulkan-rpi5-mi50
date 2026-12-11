@@ -1,0 +1,73 @@
+name: daily-release-check
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 5 * * *"   # daily, off-peak
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      new: ${{ steps.compare.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # assignment (not echo-substitution): a resolver failure must fail the step,
+          # not propagate an empty tag into the build job
+          tag=$(./build.sh --print-latest)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          # match drafts too — a pending draft must block duplicate builds
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "A release (draft or published) for $TAG already exists."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "No release for $TAG yet."
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.new == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: build/sysroot
+          key: arm64-trixie-sysroot-v2
+      - name: Set up qemu binfmt (mmdebstrap executes arm64 postinst/trigger binaries)
+        uses: docker/setup-qemu-action@v3
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build glslang-tools glslc \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu mmdebstrap
+      - name: Build deb
+        # CI runners are disposable — use all cores (build.sh's default halves
+        # them to keep a local machine usable)
+        run: ./build.sh --deb --jobs "$(nproc)" --tag "${{ needs.check.outputs.tag }}"
+      - name: Make the sysroot readable for the cache post-step
+        run: sudo chown -R "$(id -u):$(id -g)" build/sysroot
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          gh release create "$TAG" build/out/*.deb build/out/SHA256SUMS \
+            --title "llama.cpp $TAG" \
+            --notes "Automated Vulkan/arm64 build of llama.cpp $TAG."
