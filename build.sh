@@ -62,7 +62,7 @@ UI_CMAKE=(-DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=ON)
 PKG_DESC="llama.cpp Vulkan inference server (MI50 on RPi5)
  llama.cpp built with the Vulkan (RADV) backend and the embedded Llama Chat UI,
  for the MI50-on-Raspberry-Pi-5 box. Ships llama-server + CLI tools, the
- llama-cpp.service unit (auto-enabled), and the router preset
+ llama-cpp.service unit, and the router preset
  /etc/llama-cpp/models.ini."
 [ -n "$OUT_DIR_OPT" ] && OUT_DIR="$OUT_DIR_OPT"
 
@@ -211,6 +211,7 @@ rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/stage"
 DESTDIR="$OUT_DIR/stage" cmake --install "$SRC/build"
 install -D -m 0644 "$HERE/llama-cpp.service" "$OUT_DIR/stage/lib/systemd/system/llama-cpp.service"
+install -D -m 0644 "$HERE/llama-cpp.sysusers" "$OUT_DIR/stage/usr/lib/sysusers.d/llama-cpp.conf"
 install -D -m 0644 "$HERE/models.ini"        "$OUT_DIR/stage/etc/llama-cpp/models.ini"
 
 echo "$REF"  > "$OUT_DIR/VERSION"
@@ -223,37 +224,54 @@ if [ "$DEB" = 1 ]; then
   rm -rf "$DEBDIR"; cp -a "$OUT_DIR/stage" "$DEBDIR"
   mkdir -p "$DEBDIR/DEBIAN"
 
-  DEPS=$(find "$DEBDIR" -type f \( -path "*/usr/bin/*" -o -name "*.so*" \) -print0 \
-         | xargs -0 -r dpkg-shlibdeps -O 2>/dev/null \
-         | sed -n 's/^shlibs:Depends=//p' | tr ',' '\n' \
-         | sed 's/^ *//;s/ *$//' | grep -v '^$' | sort -u | paste -sd, - || true)
-  [ -n "$DEPS" ] || DEPS="libc6, libstdc++6, libvulkan1"
+  # dpkg-shlibdeps can't resolve arm64 libs here, so deps are explicit; assert DT_NEEDED stays covered
+  READELF=readelf
+  [ "$CROSS" = 1 ] && READELF=aarch64-linux-gnu-readelf
+  while IFS= read -r f; do
+    for lib in $("$READELF" -d "$f" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | sort -u); do
+      case "$lib" in
+        libllama*.so*|libggml*.so*|libmtmd.so*) ;;
+        libgcc_s.so.1|libm.so.6|libc.so.6|ld-linux*.so*|libstdc++.so.6|libgomp.so.1|libvulkan.so.1) ;;
+        *) die "unexpected DT_NEEDED $lib in $f — update the explicit Depends" ;;
+      esac
+    done
+  done < <(find "$DEBDIR" -type f \( -path "*/usr/bin/*" -o -name "*.so*" \) | sort)
+  DEPS="libc6, libgcc-s1, libgomp1, libstdc++6, libvulkan1"
+
+  DEBVER="$VER"
+  case "$DEBVER" in *-*) ;; *) DEBVER="$VER-1" ;; esac
 
   cat > "$DEBDIR/DEBIAN/control" <<EOF
 Package: $PKG
-Version: $VER
+Version: $DEBVER
 Architecture: arm64
-Maintainer: pi <pi@rpi5>
-Depends: $DEPS
+Maintainer: Kotowski <323534251+kotowski-app@users.noreply.github.com>
+Depends: $DEPS, systemd
 Section: science
 Priority: optional
+Homepage: https://github.com/kotowski-app/llama-cpp-vulkan-rpi5-mi50
 Description: $PKG_DESC
 EOF
   echo "/etc/llama-cpp/models.ini" > "$DEBDIR/DEBIAN/conffiles"
   cat > "$DEBDIR/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+systemd-sysusers /usr/lib/sysusers.d/llama-cpp.conf || systemd-sysusers
+install -d -m 0755 -o llama-cpp -g llama-cpp /var/lib/llama-cpp
 ldconfig || true
-systemctl daemon-reload || true
-systemctl enable --now llama-cpp.service || true
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  deb-systemd-invoke try-restart llama-cpp.service >/dev/null || true
+fi
 EOF
-  # stop+disable on removal only; upgrades keep the old process serving — restart manually
   cat > "$DEBDIR/DEBIAN/prerm" <<'EOF'
 #!/bin/sh
 set -e
 case "$1" in
   remove|deconfigure|failed-upgrade)
-    systemctl disable --now llama-cpp.service 2>/dev/null || true
+    if [ -d /run/systemd/system ]; then
+      systemctl disable --now llama-cpp.service 2>/dev/null || true
+    fi
     ;;
 esac
 EOF
@@ -262,23 +280,27 @@ EOF
 set -e
 case "$1" in
   remove|purge|disappear)
-    systemctl daemon-reload 2>/dev/null || true
+    if [ -d /run/systemd/system ]; then
+      systemctl daemon-reload 2>/dev/null || true
+    fi
     ldconfig || true
     ;;
 esac
 if [ "$1" = "purge" ]; then
+  [ -L /var/lib/llama-cpp/models ] && rm -f /var/lib/llama-cpp/models
+  rmdir --ignore-fail-on-non-empty /var/lib/llama-cpp 2>/dev/null || true
   rmdir --ignore-fail-on-non-empty /etc/llama-cpp 2>/dev/null || true
 fi
 EOF
   chmod 0755 "$DEBDIR/DEBIAN/postinst" "$DEBDIR/DEBIAN/prerm" "$DEBDIR/DEBIAN/postrm"
 
-  DEBNAME="${PKG}_${VER}_arm64.deb"
+  DEBNAME="${PKG}_${DEBVER}_arm64.deb"
   dpkg-deb --build --root-owner-group "$DEBDIR" "$OUT_DIR/$DEBNAME"
   note "deb built: $OUT_DIR/$DEBNAME"
 fi
 
 ( cd "$OUT_DIR" && sha256sum VERSION COMMIT "${PKG}_${VER}_arm64.tar.gz" \
-    $( [ "$DEB" = 1 ] && echo "${PKG}_${VER}_arm64.deb" ) > SHA256SUMS )
+    $( [ "$DEB" = 1 ] && echo "$DEBNAME" ) > SHA256SUMS )
 
 cat <<EOF
 
@@ -287,7 +309,7 @@ Build complete.
   Out:     $OUT_DIR
     stage/                                (usr/, etc/, lib/systemd/)
     ${PKG}_${VER}_arm64.tar.gz  (manual-install tarball)
-$( [ "$DEB" = 1 ] && echo "    ${PKG}_${VER}_arm64.deb   (install: sudo apt install ./<deb>)" )
+$( [ "$DEB" = 1 ] && echo "    $DEBNAME   (install: sudo apt install ./<deb>)" )
     VERSION, COMMIT, SHA256SUMS
 
   Next: copy to the Pi; install: sudo apt install ./llama-cpp-vulkan_<ver>_arm64.deb

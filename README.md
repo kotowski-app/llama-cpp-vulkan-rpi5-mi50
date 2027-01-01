@@ -6,8 +6,10 @@ Purpose: build an optimized package whenever a new stable llama.cpp release land
 `build.sh` fetches the latest stable upstream tag and cross-builds
 `llama-cpp-vulkan_<ver>_arm64.deb` with tuned `models.ini` and a systemd unit.
 
-The deb ships `llama-cpp.service`, auto-enabled on install; settings are optimized
-for the MI50 32 GB.
+The deb ships `llama-cpp.service`, not auto-enabled on install; settings are optimized
+for the MI50 32 GB. The service runs as a dedicated `llama-cpp` system user
+(created via `sysusers.d`); `models.ini` points at `/var/lib/llama-cpp/models/`
+— edit it (or symlink that path) to wherever your models live.
 
 > [!IMPORTANT]
 > The server serves plain HTTP on port 8089 on all interfaces — unsafe outside a
